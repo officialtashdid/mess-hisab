@@ -10,3 +10,6 @@ node_modules/
 # local secrets
 .env
 .env.*
+
+# scratch / secrets
+New folder/

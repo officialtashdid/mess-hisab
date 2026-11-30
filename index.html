@@ -403,6 +403,27 @@
   details.sqlbox .btn-row{margin-top:10px}
   #cloudKey{font-size:14.5px;letter-spacing:.01em}
 
+  /* ---------- sync bar ---------- */
+  .syncbar{
+    max-width:1200px;margin:0 auto;padding:0 20px 10px;
+    display:flex;align-items:center;gap:8px;font-size:13.5px;color:var(--muted);
+  }
+  .syncbar[hidden]{display:none}
+  .syncbar .dot{width:8px;height:8px;border-radius:50%;background:var(--muted);flex:none}
+  .syncbar.on{color:var(--good)}
+  .syncbar.on .dot{background:var(--good);box-shadow:0 0 0 3px rgba(13,138,79,.15)}
+  .syncbar.err{color:var(--bad)}
+  .syncbar.err .dot{background:var(--bad)}
+  .syncbar.work{color:var(--accent)}
+  .syncbar.work .dot{background:var(--accent);animation:pulse 1s infinite}
+  @keyframes pulse{0%,100%{opacity:1}50%{opacity:.35}}
+  .sync-refresh{
+    margin-left:auto;width:28px;height:28px;border-radius:9px;border:1px solid var(--line);
+    background:var(--surface);color:var(--muted);display:grid;place-items:center;
+    cursor:pointer;font-size:15px;line-height:1;
+  }
+  .sync-refresh:hover{color:var(--text);border-color:var(--brand)}
+
   /* ---------- settle cards (mobile) ---------- */  .settle-cards{display:none;flex-direction:column;gap:10px;margin-top:14px}
   .scard{border:1px solid var(--line);border-radius:16px;padding:14px 16px;background:var(--surface-2)}
   .scard-top{display:flex;align-items:center;justify-content:space-between;gap:10px}
@@ -525,6 +546,11 @@
     <button data-act="tab" data-tab="settle">হিসাব</button>
     <button data-act="tab" data-tab="settings"><span class="t-long">সদস্য ও সেটিংস</span><span class="t-short">সেটিংস</span></button>
   </nav>
+  <div class="syncbar" id="syncBar" hidden>
+    <span class="dot" id="syncDot"></span>
+    <span id="syncText">ক্লাউড বন্ধ</span>
+    <button class="sync-refresh" data-act="cloudSyncNow" title="এখনই সিঙ্ক করুন" aria-label="এখনই সিঙ্ক করুন">⟳</button>
+  </div>
 </header>
 
 <main class="wrap">
@@ -847,6 +873,7 @@ async function cloudConnect(opts){
   opts = opts || {};
   const cfg = opts.cfg || cloudReadForm();
   if (!cfg) return;
+  cloud.cfg = cfg;
   if (location.protocol === 'file:') {
     cloud.status = 'error';
     cloud.error = 'লোকাল ফাইল (file://) থেকে ক্লাউড সিঙ্ক হয় না — লাইভ সাইটে খুলুন';
@@ -891,6 +918,7 @@ async function cloudConnect(opts){
     if (!opts.silent) toast('সংযোগ ব্যর্থ: ' + cloud.error.slice(0, 70));
   }
   render();
+  cloudPaint();
 }
 
 function cloudHasContent(blob){
@@ -909,10 +937,12 @@ function cloudApply(data, updatedAt, silent){
   if (!data || typeof data !== 'object') return;
   if (updatedAt && cloud.lastApplied && String(updatedAt) <= String(cloud.lastApplied)) return;
   cloud.lastApplied = updatedAt || new Date().toISOString();
+  cloud.lastSync = Date.now();
   state = normalizeState(data);
   try { localStorage.setItem(LS_KEY, JSON.stringify(state)); } catch(e) {}
   if (!silent) toast('ক্লাউড থেকে আপডেট এসেছে');
   render();
+  cloudPaint();
 }
 
 function cloudQueue(){
@@ -936,6 +966,7 @@ async function cloudPush(){
     cloud.lastSync = Date.now();
     cloud.error = '';
     cloudBroadcast();
+    setTimeout(cloudPull, 1500);
   } catch(e) {
     cloud.status = 'error';
     cloud.error = (e && e.message) ? e.message : String(e);
@@ -983,8 +1014,18 @@ function cloudStartPolling(){
   if (cloud.poll) clearInterval(cloud.poll);
   cloud.poll = setInterval(function(){
     if (document.visibilityState === 'visible' && cloud.client && !cloud.busy) cloudPull();
-  }, 45000);
+  }, 10000);
 }
+
+document.addEventListener('visibilitychange', function(){
+  if (document.visibilityState === 'visible' && cloud.client && !cloud.busy) cloudPull();
+});
+window.addEventListener('focus', function(){
+  if (cloud.client && !cloud.busy) cloudPull();
+});
+window.addEventListener('online', function(){
+  if (cloud.client) { cloudPush(); setTimeout(cloudPull, 1500); }
+});
 
 function cloudDisconnect(){
   try { if (cloud.client && cloud.channel) cloud.client.removeChannel(cloud.channel); } catch(e) {}
@@ -997,6 +1038,7 @@ function cloudDisconnect(){
   if (cloud.cfg) { cloud.cfg = Object.assign({}, cloud.cfg, { auto: false }); cloudStoreCfg(cloud.cfg); }
   toast('ক্লাউড সিঙ্ক বন্ধ করা হলো');
   render();
+  cloudPaint();
 }
 
 function cloudShare(){
@@ -1039,6 +1081,7 @@ function cloudBoot(){
       cloud.cfg = c0;
       cloud.status = 'error';
       cloud.error = 'লোকাল ফাইল (file://) থেকে ক্লাউড সিঙ্ক হয় না — লাইভ সাইটে খুলুন';
+      cloudPaint();
     }
     return;
   }
@@ -1063,6 +1106,22 @@ function cloudPaint(){
   if (line) line.textContent = cloudStatusLine();
   const btn = document.getElementById('cloudConnectBtn');
   if (btn) btn.textContent = (cloud.status === 'on' || cloud.status === 'syncing') ? 'আবার সংযুক্ত করুন' : 'সংযুক্ত করুন';
+
+  const bar = document.getElementById('syncBar');
+  if (bar) {
+    bar.hidden = false;
+    bar.className = 'syncbar ' + (cloud.status === 'on' ? 'on' : (cloud.status === 'error' ? 'err' : (cloud.status === 'syncing' || cloud.status === 'connecting' ? 'work' : '')));
+    const txt = document.getElementById('syncText');
+    if (txt) txt.textContent = cloudBarText();
+  }
+}
+
+function cloudBarText(){
+  if (cloud.status === 'error') return 'সিঙ্ক সমস্যা — বিস্তারিত সেটিংসে';
+  if (cloud.status === 'connecting') return 'সংযুক্ত হচ্ছে…';
+  if (cloud.status === 'syncing') return 'সিঙ্ক হচ্ছে…';
+  if (cloud.status === 'on') return 'সংযুক্ত • শেষ সিঙ্ক ' + timeStr(cloud.lastSync);
+  return 'ক্লাউড বন্ধ — সেটিংসে গিয়ে সংযুক্ত করুন';
 }
 
 function copyToClipboard(text){
@@ -2225,6 +2284,11 @@ document.addEventListener('click', function(ev){
       if (cloud.client) { cloudPush(); toast('সিঙ্ক হচ্ছে…'); }
       else toast('আগে Supabase-এ সংযুক্ত করুন');
       break;
+    case 'cloudSyncNow':
+      if (cloud.client) { cloudPush(); setTimeout(cloudPull, 1200); toast('সিঙ্ক হচ্ছে…'); }
+      else if (cloud.cfg) { cloudConnect({ cfg: cloud.cfg }); }
+      else { ui.tab = 'settings'; render(); toast('আগে সেটিংসে গিয়ে সংযুক্ত করুন'); }
+      break;
     case 'cloudShare': cloudShare(); break;
     case 'cloudDisconnect': cloudDisconnect(); break;
     case 'cloudNewRoom': {
@@ -2373,6 +2437,7 @@ document.addEventListener('change', function(ev){
 const duty0 = rotationInfo(todayStr());
 ui.draft.memberId = duty0 ? duty0.member.id : (state.members[0] ? state.members[0].id : '');
 render();
+cloudPaint();
 cloudBoot();
 
 })();
