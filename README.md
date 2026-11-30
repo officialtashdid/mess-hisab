@@ -1,5 +1,7 @@
 # 🍚 মেস হিসাব — Mess Hisab
 
+[![Deploy to Vercel](https://github.com/officialtashdid/mess-hisab/actions/workflows/deploy.yml/badge.svg)](https://github.com/officialtashdid/mess-hisab/actions/workflows/deploy.yml)
+
 মেস/মিল-ব্যবস্থার সম্পূর্ণ হিসাব একটাই HTML ফাইলে — কোনো বিল্ড বা সার্ভার লাগে না।
 লোকালে `localStorage`-এ চলে, আর চাইলে **Supabase** ক্লাউড ডাটাবেসে সব ডিভাইসের ডেটা এক রাখা যায়।
 
