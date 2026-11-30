@@ -990,7 +990,10 @@ function cloudShare(){
   try {
     b64 = btoa(JSON.stringify(payload)).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
   } catch(e) { toast('লিংক তৈরি করা যায়নি'); return; }
-  const link = location.origin + location.pathname + '#m=' + b64;
+  const base = (location.origin && location.origin !== 'null' && location.protocol !== 'file:')
+    ? location.origin + location.pathname
+    : 'https://mess-hisab-sigma.vercel.app/';
+  const link = base + '#m=' + b64;
   copyToClipboard(link).then(function(){ toast('শেয়ার লিংক কপি হয়েছে — বন্ধুদের পাঠান'); })
     .catch(function(){ toast('কপি করা যায়নি'); });
 }
