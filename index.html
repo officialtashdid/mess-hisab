@@ -855,12 +855,12 @@ async function cloudConnect(opts){
     cloud.cfg = cfg;
     cloudStoreCfg(cfg);
 
-    if (!row) {
+    if (!row || !cloudHasContent(row.data)) {
       const put = await client.rpc('mess_put', { p_room: cfg.room, p_data: state });
       if (put.error) throw put.error;
       cloud.lastWrite = put.data || '';
       cloud.lastApplied = put.data || '';
-    } else if (row.data) {
+    } else {
       cloudApply(row.data, row.updated_at, true);
     }
 
@@ -875,6 +875,18 @@ async function cloudConnect(opts){
     if (!opts.silent) toast('সংযোগ ব্যর্থ: ' + cloud.error.slice(0, 70));
   }
   render();
+}
+
+function cloudHasContent(blob){
+  if (!blob || typeof blob !== 'object' || !blob.data) return false;
+  const months = Object.keys(blob.data);
+  for (let i = 0; i < months.length; i++) {
+    const m = blob.data[months[i]] || {};
+    if (m.expenses && m.expenses.length) return true;
+    if (m.meals && Object.keys(m.meals).length) return true;
+    if (m.bulk && Object.keys(m.bulk).length) return true;
+  }
+  return false;
 }
 
 function cloudApply(data, updatedAt, silent){
