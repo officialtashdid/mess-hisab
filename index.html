@@ -737,6 +737,13 @@ function save(){
 const CLOUD_KEY = 'messHisab.cloud.v1';
 const SUPABASE_SDK_URL = 'https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2.45.4/dist/umd/supabase.js';
 const CLOUD_TABLE = 'mess_state';
+/* সাইটে ঢুকলেই যাতে নিজে থেকে কানেক্ট হয় — এই ডিফল্ট রুম */
+const DEFAULT_CLOUD = {
+  url: 'https://rjwjkdbowfdwxcfoskds.supabase.co',
+  key: 'sb_publishable_-gPTXZXr56RIhic69dfrlg_TwDEsOZo',
+  room: 'axxa89v7efe46fyn',
+  auto: true
+};
 const CLOUD_SQL = `-- Supabase → SQL Editor → New query → এই পুরোটা পেস্ট করে RUN
 
 -- ১) ডেটা টেবিল
@@ -922,13 +929,19 @@ async function cloudConnect(opts){
 }
 
 function cloudHasContent(blob){
-  if (!blob || typeof blob !== 'object' || !blob.data) return false;
-  const months = Object.keys(blob.data);
+  if (!blob || typeof blob !== 'object') return false;
+  const months = Object.keys(blob.data || {});
   for (let i = 0; i < months.length; i++) {
-    const m = blob.data[months[i]] || {};
+    const m = (blob.data || {})[months[i]] || {};
     if (m.expenses && m.expenses.length) return true;
     if (m.meals && Object.keys(m.meals).length) return true;
     if (m.bulk && Object.keys(m.bulk).length) return true;
+  }
+  // সদস্যের নাম/সংখ্যা বদলালেও সেটা "আসল ডেটা" — খালি ডিভাইসে মুছে ফেলা যাবে না
+  const members = Array.isArray(blob.members) ? blob.members : [];
+  if (members.length !== 5) return true;
+  for (let i = 0; i < members.length; i++) {
+    if (String(members[i] && members[i].name || '') !== 'সদস্য ' + BN_DIGITS[i + 1]) return true;
   }
   return false;
 }
@@ -1093,7 +1106,10 @@ function cloudBoot(){
     return;
   }
   const cfg = cloudLoadCfg();
-  if (cfg && cfg.auto !== false) cloudConnect({ cfg: cfg, silent: true });
+  if (cfg && cfg.auto !== false) { cloudConnect({ cfg: cfg, silent: true }); return; }
+  if (DEFAULT_CLOUD.url && DEFAULT_CLOUD.key && DEFAULT_CLOUD.room) {
+    cloudConnect({ cfg: DEFAULT_CLOUD, silent: true });
+  }
 }
 
 function cloudPaint(){
