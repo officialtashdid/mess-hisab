@@ -1,0 +1,12 @@
+# OS / editor
+.DS_Store
+Thumbs.db
+desktop.ini
+*.log
+
+# deps (not needed for this project)
+node_modules/
+
+# local secrets
+.env
+.env.*
