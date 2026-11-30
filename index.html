@@ -1476,7 +1476,6 @@ function dashboardHTML(){
       '</div>' +
       '<div class="btn-row" style="justify-content:center">' +
         '<button class="btn" data-act="tab" data-tab="settings">সদস্য ঠিক করুন</button>' +
-        '<button class="btn ghost" data-act="demo">✨ ডেমো ডেটা দেখুন</button>' +
       '</div>' +
     '</div>'
   ) : '';
@@ -1902,7 +1901,6 @@ function settingsHTML(){
       '<div class="btn-row">' +
         '<button class="btn" data-act="export">⬇️ ব্যাকআপ ডাউনলোড</button>' +
         '<button class="btn ghost" data-act="import">⬆️ ব্যাকআপ ফিরিয়ে আনুন</button>' +
-        '<button class="btn ghost" data-act="demo">✨ ডেমো ডেটা</button>' +
         '<button class="btn danger" data-act="reset">সব ডেটা মুছুন</button>' +
       '</div>' +
       '<input type="file" id="importFile" accept=".json,application/json" class="hidden">' +
@@ -2184,43 +2182,6 @@ function resetAll(){
   save(); render(); toast('সব ডেটা মুছে ফেলা হয়েছে');
 }
 
-function demoData(){
-  const mk = ui.month;
-  const md = monthData(mk);
-  if ((md.expenses.length || Object.keys(md.meals).length) && !confirm('এই মাসের বর্তমান ডেটা মুছে ডেমো ডেটা বসানো হবে। চালিয়ে যাবেন?')) return;
-  md.meals = {}; md.bulk = {}; md.expenses = [];
-  const last = daysInMonth(mk);
-  const names = ['রফিক','সাজিদ','তানভীর','মেহেদী','শুভ'];
-  state.members.forEach((m,i) => {
-    if (!/^সদস্য /.test(m.name) && m.name) return;
-    if (names[i]) m.name = names[i];
-  });
-  for (let day = 1; day <= last; day++) {
-    const ds = mk + '-' + pad2(day);
-    const rec = {};
-    state.members.forEach((m,i) => {
-      if ((day + i) % 9 === 0) return;
-      rec[m.id] = { l: 1, d: ((day + i) % 4 === 0) ? 0 : 1 };
-    });
-    if (Object.keys(rec).length) md.meals[ds] = rec;
-  }
-  for (let day = 1; day <= last; day += 2) {
-    const ds = mk + '-' + pad2(day);
-    const info = rotationInfo(ds);
-    if (!info) break;
-    const cats = ['বাজার','সবজি','মাছ-মাংস','মুদি','গ্যাস/অন্যান্য'];
-    md.expenses.push({
-      id: uid('e'),
-      date: ds,
-      memberId: info.member.id,
-      cat: cats[(day + 1) % cats.length],
-      amount: 480 + ((day * 341) % 1400),
-      note: day % 6 === 1 ? 'সাপ্তাহিক বাজার' : ''
-    });
-  }
-  save(); render(); toast('ডেমো ডেটা তৈরি হয়েছে ✨');
-}
-
 function copySummary(){
   const mk = ui.month, c = compute(mk);
   let txt = (state.settings.messName || 'মেস হিসাব') + ' — ' + monthLabel(mk) + '\n';
@@ -2285,7 +2246,6 @@ document.addEventListener('click', function(ev){
       break;
     }
     case 'reset': resetAll(); break;
-    case 'demo': demoData(); break;
     case 'print': window.print(); break;
     case 'copy': copySummary(); break;
     case 'cloudConnect': {
