@@ -388,6 +388,21 @@
   .mchip span{color:var(--muted);font-size:14.5px;white-space:nowrap}
   .mchip small{color:var(--muted);font-size:12.5px;white-space:nowrap}
 
+  /* ---------- sql / cloud ---------- */
+  details.sqlbox{
+    margin-top:14px;border:1px solid var(--line);border-radius:12px;
+    padding:12px 16px;background:var(--surface-2);
+  }
+  details.sqlbox summary{cursor:pointer;font-weight:600;font-size:15.5px;color:var(--text)}
+  details.sqlbox[open] summary{margin-bottom:2px}
+  details.sqlbox pre{
+    margin:10px 0 0;padding:12px;background:var(--surface);border:1px solid var(--line);
+    border-radius:10px;white-space:pre-wrap;font-size:13px;line-height:1.55;max-height:300px;
+    overflow:auto;font-family:ui-monospace,Consolas,'Courier New',monospace;color:var(--text);
+  }
+  details.sqlbox .btn-row{margin-top:10px}
+  #cloudKey{font-size:14.5px;letter-spacing:.01em}
+
   /* ---------- settle cards (mobile) ---------- */  .settle-cards{display:none;flex-direction:column;gap:10px;margin-top:14px}
   .scard{border:1px solid var(--line);border-radius:16px;padding:14px 16px;background:var(--surface-2)}
   .scard-top{display:flex;align-items:center;justify-content:space-between;gap:10px}
@@ -685,6 +700,348 @@ function save(){
   } catch(e) {
     if (!saveWarned) { saveWarned = true; toast('সংরক্ষণ করা যাচ্ছে না — ব্যাকআপ ডাউনলোড করুন'); }
   }
+  cloudQueue();
+}
+
+/* ============================================================
+   ক্লাউড সিঙ্ক — Supabase
+   রুম কোড গোপন কী; টেবিলে সরাসরি অ্যাক্সেস বন্ধ (RLS),
+   শুধু security-definer ফাংশন দিয়ে পড়া/লেখা হয়।
+   ============================================================ */
+const CLOUD_KEY = 'messHisab.cloud.v1';
+const SUPABASE_SDK_URL = 'https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2.45.4/dist/umd/supabase.js';
+const CLOUD_TABLE = 'mess_state';
+const CLOUD_SQL = `-- Supabase → SQL Editor → New query → এই পুরোটা পেস্ট করে RUN
+
+-- ১) ডেটা টেবিল
+create table if not exists public.mess_state (
+  id text primary key,
+  data jsonb not null default '{}'::jsonb,
+  updated_at timestamptz not null default now()
+);
+
+-- ২) সরাসরি টেবিল অ্যাক্সেস বন্ধ
+alter table public.mess_state enable row level security;
+drop policy if exists "mess read"   on public.mess_state;
+drop policy if exists "mess insert" on public.mess_state;
+drop policy if exists "mess update" on public.mess_state;
+drop policy if exists "mess delete" on public.mess_state;
+
+-- ৩) শুধু রুম কোড জানা থাকলে পড়া/লেখা (security definer)
+create or replace function public.mess_get(p_room text)
+returns table (data jsonb, updated_at timestamptz)
+language sql
+security definer
+set search_path = public
+as $$
+  select s.data, s.updated_at
+  from public.mess_state s
+  where s.id = p_room;
+$$;
+
+create or replace function public.mess_put(p_room text, p_data jsonb)
+returns timestamptz
+language plpgsql
+security definer
+set search_path = public
+as $$
+declare v_ts timestamptz := now();
+begin
+  insert into public.mess_state (id, data, updated_at)
+  values (p_room, p_data, v_ts)
+  on conflict (id) do update
+    set data = excluded.data, updated_at = excluded.updated_at;
+  return v_ts;
+end;
+$$;
+
+grant execute on function public.mess_get(text) to anon, authenticated;
+grant execute on function public.mess_put(text, jsonb) to anon, authenticated;`;
+
+const cloud = {
+  cfg: null, client: null, channel: null, poll: null, sdk: null,
+  status: 'off', error: '', lastSync: 0, lastWrite: '', lastApplied: '',
+  timer: null, pullTimer: null, busy: false, lastErrToast: 0
+};
+
+function newRoomCode(){
+  const abc = 'abcdefghjkmnpqrstuvwxyz23456789';
+  const bytes = new Uint8Array(16);
+  if (window.crypto && window.crypto.getRandomValues) window.crypto.getRandomValues(bytes);
+  else for (let i = 0; i < 16; i++) bytes[i] = Math.floor(Math.random() * 256);
+  let out = '';
+  for (let i = 0; i < 16; i++) out += abc[bytes[i] % abc.length];
+  return out;
+}
+
+function cloudLoadCfg(){
+  try {
+    const c = JSON.parse(localStorage.getItem(CLOUD_KEY) || 'null');
+    return (c && c.url && c.key && c.room) ? c : null;
+  } catch(e) { return null; }
+}
+function cloudStoreCfg(cfg){
+  try {
+    if (cfg) localStorage.setItem(CLOUD_KEY, JSON.stringify(cfg));
+    else localStorage.removeItem(CLOUD_KEY);
+  } catch(e) {}
+}
+
+function cloudStatusLabel(){
+  return { off:'ক্লাউড বন্ধ', connecting:'সংযুক্ত হচ্ছে…', on:'সংযুক্ত', syncing:'সিঙ্ক হচ্ছে…', error:'সমস্যা' }[cloud.status] || 'ক্লাউড বন্ধ';
+}
+function cloudStatusLine(){
+  if (cloud.status === 'error') return 'সমস্যা: ' + (cloud.error || 'অজানা');
+  if (cloud.status === 'connecting') return 'সংযোগ করা হচ্ছে…';
+  if (cloud.status === 'syncing') return 'আপলোড হচ্ছে…';
+  if (cloud.status === 'on' && cloud.cfg) return 'সর্বশেষ সিঙ্ক ' + timeStr(cloud.lastSync) + ' • রুম ' + cloud.cfg.room;
+  return 'সংযুক্ত নয় — Project URL আর anon key দিয়ে সংযুক্ত করুন।';
+}
+function timeStr(ts){
+  if (!ts) return '—';
+  const d = new Date(ts);
+  if (isNaN(d.getTime())) return '—';
+  return pad2(d.getHours()) + ':' + pad2(d.getMinutes()) + ':' + pad2(d.getSeconds());
+}
+
+function loadCloudSDK(){
+  if (window.supabase && window.supabase.createClient) return Promise.resolve(window.supabase);
+  if (cloud.sdk) return cloud.sdk;
+  cloud.sdk = new Promise(function(resolve, reject){
+    const s = document.createElement('script');
+    s.src = SUPABASE_SDK_URL;
+    s.async = true;
+    s.onload = function(){
+      if (window.supabase && window.supabase.createClient) resolve(window.supabase);
+      else { cloud.sdk = null; reject(new Error('SDK লোড হয়নি')); }
+    };
+    s.onerror = function(){ cloud.sdk = null; reject(new Error('ইন্টারনেট নেই — Supabase লোড হয়নি')); };
+    document.head.appendChild(s);
+  });
+  return cloud.sdk;
+}
+
+function cloudReadForm(){
+  const urlEl = document.getElementById('cloudUrl');
+  const keyEl = document.getElementById('cloudKey');
+  const roomEl = document.getElementById('cloudRoom');
+  const url = urlEl ? urlEl.value.trim().replace(/\/+$/, '') : '';
+  const key = keyEl ? keyEl.value.trim() : '';
+  let room = roomEl ? roomEl.value.trim().replace(/[^a-zA-Z0-9_-]/g, '') : '';
+  if (!url || !key) { toast('Project URL আর anon key — দুটোই দিন'); return null; }
+  if (!/^https?:\/\//i.test(url)) { toast('URL https:// দিয়ে শুরু করুন'); return null; }
+  if (!room) { room = newRoomCode(); if (roomEl) roomEl.value = room; }
+  if (room.length < 8) { toast('রুম কোড অন্তত ৮ অক্ষরের দিন'); return null; }
+  return { url: url, key: key, room: room, auto: true };
+}
+
+async function cloudConnect(opts){
+  opts = opts || {};
+  const cfg = opts.cfg || cloudReadForm();
+  if (!cfg) return;
+  cloud.status = 'connecting';
+  cloud.error = '';
+  cloudPaint();
+  try {
+    const sdk = await loadCloudSDK();
+    const client = sdk.createClient(cfg.url, cfg.key, {
+      auth: { persistSession: false, autoRefreshToken: false }
+    });
+    const res = await client.rpc('mess_get', { p_room: cfg.room });
+    if (res.error) throw res.error;
+    const row = Array.isArray(res.data) ? res.data[0] : res.data;
+
+    cloud.client = client;
+    cloud.cfg = cfg;
+    cloudStoreCfg(cfg);
+
+    if (!row) {
+      const put = await client.rpc('mess_put', { p_room: cfg.room, p_data: state });
+      if (put.error) throw put.error;
+      cloud.lastWrite = put.data || '';
+      cloud.lastApplied = put.data || '';
+    } else if (row.data) {
+      cloudApply(row.data, row.updated_at, true);
+    }
+
+    cloud.status = 'on';
+    cloud.lastSync = Date.now();
+    cloudSubscribe();
+    cloudStartPolling();
+    if (!opts.silent) toast('Supabase-এ সংযুক্ত ✓');
+  } catch(e) {
+    cloud.status = 'error';
+    cloud.error = (e && e.message) ? e.message : String(e);
+    if (!opts.silent) toast('সংযোগ ব্যর্থ: ' + cloud.error.slice(0, 70));
+  }
+  render();
+}
+
+function cloudApply(data, updatedAt, silent){
+  if (!data || typeof data !== 'object') return;
+  if (updatedAt && cloud.lastApplied && String(updatedAt) <= String(cloud.lastApplied)) return;
+  cloud.lastApplied = updatedAt || new Date().toISOString();
+  state = normalizeState(data);
+  try { localStorage.setItem(LS_KEY, JSON.stringify(state)); } catch(e) {}
+  if (!silent) toast('ক্লাউড থেকে আপডেট এসেছে');
+  render();
+}
+
+function cloudQueue(){
+  if (!cloud.client || !cloud.cfg) return;
+  clearTimeout(cloud.timer);
+  cloud.timer = setTimeout(cloudPush, 700);
+}
+
+async function cloudPush(){
+  if (!cloud.client || !cloud.cfg) return;
+  if (cloud.busy) { cloud.timer = setTimeout(cloudPush, 700); return; }
+  cloud.busy = true;
+  cloud.status = 'syncing';
+  cloudPaint();
+  try {
+    const res = await cloud.client.rpc('mess_put', { p_room: cloud.cfg.room, p_data: state });
+    if (res.error) throw res.error;
+    cloud.status = 'on';
+    cloud.lastWrite = res.data || '';
+    cloud.lastApplied = res.data || '';
+    cloud.lastSync = Date.now();
+    cloud.error = '';
+    cloudBroadcast();
+  } catch(e) {
+    cloud.status = 'error';
+    cloud.error = (e && e.message) ? e.message : String(e);
+    if (Date.now() - cloud.lastErrToast > 20000) {
+      cloud.lastErrToast = Date.now();
+      toast('সিঙ্ক ব্যর্থ — লোকাল ডেটা ঠিক আছে');
+    }
+  }
+  cloud.busy = false;
+  cloudPaint();
+}
+
+async function cloudPull(){
+  if (!cloud.client || !cloud.cfg || cloud.busy) return;
+  try {
+    const res = await cloud.client.rpc('mess_get', { p_room: cloud.cfg.room });
+    if (res.error) throw res.error;
+    const row = Array.isArray(res.data) ? res.data[0] : null;
+    if (row && row.data && String(row.updated_at) !== String(cloud.lastApplied)) {
+      cloudApply(row.data, row.updated_at, false);
+    }
+  } catch(e) { /* চুপচাপ — পরেরবার আবার চেষ্টা হবে */ }
+}
+function cloudPullSoon(){
+  clearTimeout(cloud.pullTimer);
+  cloud.pullTimer = setTimeout(cloudPull, 400);
+}
+
+function cloudSubscribe(){
+  if (!cloud.client || !cloud.cfg) return;
+  try { if (cloud.channel) cloud.client.removeChannel(cloud.channel); } catch(e) {}
+  cloud.channel = cloud.client
+    .channel('mess-' + cloud.cfg.room, { config: { broadcast: { self: false } } })
+    .on('broadcast', { event: 'changed' }, function(){ cloudPullSoon(); })
+    .subscribe();
+}
+
+function cloudBroadcast(){
+  try {
+    if (cloud.channel) cloud.channel.send({ type: 'broadcast', event: 'changed', payload: { t: Date.now() } });
+  } catch(e) {}
+}
+
+function cloudStartPolling(){
+  if (cloud.poll) clearInterval(cloud.poll);
+  cloud.poll = setInterval(function(){
+    if (document.visibilityState === 'visible' && cloud.client && !cloud.busy) cloudPull();
+  }, 45000);
+}
+
+function cloudDisconnect(){
+  try { if (cloud.client && cloud.channel) cloud.client.removeChannel(cloud.channel); } catch(e) {}
+  if (cloud.poll) { clearInterval(cloud.poll); cloud.poll = null; }
+  cloud.channel = null;
+  cloud.client = null;
+  cloud.status = 'off';
+  cloud.error = '';
+  cloud.lastSync = 0;
+  if (cloud.cfg) { cloud.cfg = Object.assign({}, cloud.cfg, { auto: false }); cloudStoreCfg(cloud.cfg); }
+  toast('ক্লাউড সিঙ্ক বন্ধ করা হলো');
+  render();
+}
+
+function cloudShare(){
+  if (!cloud.cfg) { toast('আগে Supabase-এ সংযুক্ত করুন'); return; }
+  const payload = { u: cloud.cfg.url, k: cloud.cfg.key, r: cloud.cfg.room };
+  let b64;
+  try {
+    b64 = btoa(JSON.stringify(payload)).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+  } catch(e) { toast('লিংক তৈরি করা যায়নি'); return; }
+  const link = location.origin + location.pathname + '#m=' + b64;
+  copyToClipboard(link).then(function(){ toast('শেয়ার লিংক কপি হয়েছে — বন্ধুদের পাঠান'); })
+    .catch(function(){ toast('কপি করা যায়নি'); });
+}
+
+function cloudParseHash(){
+  const h = String(location.hash || '');
+  if (h.indexOf('#m=') !== 0) return null;
+  try {
+    let b = h.slice(3).replace(/-/g, '+').replace(/_/g, '/');
+    while (b.length % 4) b += '=';
+    const o = JSON.parse(atob(b));
+    if (o && o.u && o.k && o.r) return { url: String(o.u), key: String(o.k), room: String(o.r), auto: true };
+  } catch(e) {}
+  return null;
+}
+
+function cloudBoot(){
+  const fromHash = cloudParseHash();
+  if (fromHash) {
+    cloudStoreCfg(fromHash);
+    try { history.replaceState(null, '', location.pathname + location.search); } catch(e) {}
+    cloudConnect({ cfg: fromHash });
+    return;
+  }
+  const cfg = cloudLoadCfg();
+  if (cfg && cfg.auto !== false) cloudConnect({ cfg: cfg, silent: true });
+}
+
+function cloudPaint(){
+  const badge = document.getElementById('cloudBadge');
+  if (badge) {
+    badge.className = 'badge ' + (cloud.status === 'on' ? 'good' : (cloud.status === 'error' ? 'bad' : ''));
+    badge.textContent = cloudStatusLabel();
+  }
+  const line = document.getElementById('cloudStatusText');
+  if (line) line.textContent = cloudStatusLine();
+  const btn = document.getElementById('cloudConnectBtn');
+  if (btn) btn.textContent = (cloud.status === 'on' || cloud.status === 'syncing') ? 'আবার সংযুক্ত করুন' : 'সংযুক্ত করুন';
+}
+
+function copyToClipboard(text){
+  return new Promise(function(resolve, reject){
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      navigator.clipboard.writeText(text).then(resolve).catch(function(){
+        fallbackCopy(text) ? resolve() : reject(new Error('copy failed'));
+      });
+    } else {
+      fallbackCopy(text) ? resolve() : reject(new Error('copy failed'));
+    }
+  });
+}
+function fallbackCopy(text){
+  try {
+    const ta = document.createElement('textarea');
+    ta.value = text;
+    ta.style.position = 'fixed';
+    ta.style.top = '-1000px';
+    document.body.appendChild(ta);
+    ta.select();
+    const ok = document.execCommand('copy');
+    ta.remove();
+    return ok;
+  } catch(e) { return false; }
 }
 
 function monthData(mk){
@@ -702,10 +1059,13 @@ const ui = {
   month: monthKeyOf(nowInit),
   day: '',
   mealMode: 'daily',
-  draft: { date: '', memberId: '', cat: CATS[0], amount: '', note: '' }
+  draft: { date: '', memberId: '', cat: CATS[0], amount: '', note: '' },
+  cloudDraft: {},
+  suggestedRoom: ''
 };
 ui.day = (ui.month === monthKeyOf(new Date())) ? todayStr() : ui.month + '-01';
 ui.draft.date = ui.day;
+ui.suggestedRoom = newRoomCode();
 
 /* ============================================================
    সময়সূচি (বাজারের পালা)
@@ -1427,6 +1787,7 @@ function settingsHTML(){
       '<input type="file" id="importFile" accept=".json,application/json" class="hidden">' +
       '<p class="tiny" style="margin-top:12px">' + (storageOK() ? 'এই ব্রাউজারে সংরক্ষণ চালু আছে।' : 'সতর্কতা: এই ব্রাউজারে সংরক্ষণ বন্ধ — ডেটা হারিয়ে যেতে পারে।') + '</p>' +
     '</div>' +
+    cloudCardHTML() +
     '<div class="card">' +
       '<h3>কীভাবে ব্যবহার করবেন</h3>' +
       '<div class="steps" style="max-width:none;margin:12px 0 0">' +
@@ -1441,6 +1802,49 @@ function settingsHTML(){
 function storageOK(){
   try { localStorage.setItem('__mh_t','1'); localStorage.removeItem('__mh_t'); return true; }
   catch(e) { return false; }
+}
+
+function valOf(id){
+  const el = document.getElementById(id);
+  return el ? el.value : '';
+}
+
+function cloudCardHTML(){
+  const cf = cloud.cfg || {};
+  const d = ui.cloudDraft || {};
+  const url = d.url != null ? d.url : (cf.url || '');
+  const key = d.key != null ? d.key : (cf.key || '');
+  const room = d.room != null ? d.room : (cf.room || ui.suggestedRoom);
+  const on = cloud.status === 'on' || cloud.status === 'syncing';
+  return '<div class="card" style="margin-bottom:18px">' +
+    '<div class="row-between wrap">' +
+      '<div style="max-width:600px"><h3>ক্লাউড সিঙ্ক <span class="muted" style="font-size:15px;font-weight:500">(Supabase)</span></h3>' +
+      '<p class="hint" style="margin-bottom:0">সব সদস্যের ফোনে একই ডেটা — Supabase ডাটাবেসে সংরক্ষিত। সংযুক্ত না থাকলেও অ্যাপ লোকাল ডেটায় চলবে।</p></div>' +
+      '<span class="badge ' + (cloud.status === 'on' ? 'good' : (cloud.status === 'error' ? 'bad' : '')) + '" id="cloudBadge">' + cloudStatusLabel() + '</span>' +
+    '</div>' +
+    '<div class="form-grid" style="margin-top:14px">' +
+      '<label class="field wide"><span>Project URL</span><input type="text" id="cloudUrl" value="' + esc(url) + '" placeholder="https://xxxxx.supabase.co" autocomplete="off" spellcheck="false"></label>' +
+      '<label class="field wide"><span>Anon public key</span><input type="text" id="cloudKey" value="' + esc(key) + '" placeholder="eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9…" autocomplete="off" spellcheck="false"></label>' +
+      '<label class="field"><span>রুম কোড (গোপন)</span><div style="display:flex;gap:8px">' +
+        '<input type="text" id="cloudRoom" value="' + esc(room) + '" autocomplete="off" spellcheck="false" maxlength="40">' +
+        '<button type="button" class="btn ghost sm" data-act="cloudNewRoom" title="নতুন রুম কোড">↻</button>' +
+      '</div></label>' +
+      '<label class="field"><span>অবস্থা</span><div class="tiny" id="cloudStatusText" style="padding-top:12px;line-height:1.45">' + cloudStatusLine() + '</div></label>' +
+    '</div>' +
+    '<div class="btn-row" style="margin-top:14px">' +
+      '<button class="btn" id="cloudConnectBtn" data-act="cloudConnect">' + (on ? 'আবার সংযুক্ত করুন' : 'সংযুক্ত করুন') + '</button>' +
+      '<button class="btn ghost" data-act="cloudSync">এখনই সিঙ্ক</button>' +
+      '<button class="btn ghost" data-act="cloudShare">শেয়ার লিংক</button>' +
+      '<button class="btn ghost" data-act="cloudDisconnect">বিচ্ছিন্ন</button>' +
+    '</div>' +
+    '<details class="sqlbox"><summary>প্রথমবার: Supabase-এ টেবিল তৈরির SQL</summary>' +
+      '<p class="tiny" style="margin-top:10px">Supabase ড্যাশবোর্ড → <b>SQL Editor</b> → New query → নিচেরটা পেস্ট → <b>Run</b>।</p>' +
+      '<pre id="cloudSql">' + esc(CLOUD_SQL) + '</pre>' +
+      '<div class="btn-row"><button class="btn ghost sm" data-act="cloudCopySql">SQL কপি করুন</button></div>' +
+      '<p class="tiny" style="margin-top:10px">🔒 টেবিলে সরাসরি অ্যাক্সেস বন্ধ (RLS); শুধু রুম কোড জানা থাকলে পড়া/লেখা যায়। ' +
+      'রুম কোড ও শেয়ার লিংক বিশ্বস্ত সদস্যদের মধ্যেই রাখুন — anon key অ্যাপে পাবলিক থাকা স্বাভাবিক।</p>' +
+    '</details>' +
+    '</div>';
 }
 
 /* ============================================================
@@ -1706,23 +2110,9 @@ function copySummary(){
     txt += '\nমিটমাট:\n';
     trans.forEach(t => { txt += t.from.name + ' → ' + t.to.name + ' ৳' + plainNum(t.amt) + '\n'; });
   }
-  const done = () => toast('হিসাব কপি হয়েছে 📋');
-  if (navigator.clipboard && navigator.clipboard.writeText) {
-    navigator.clipboard.writeText(txt).then(done).catch(fallback);
-  } else fallback();
-  function fallback(){
-    try {
-      const ta = document.createElement('textarea');
-      ta.value = txt;
-      ta.style.position = 'fixed';
-      ta.style.top = '-1000px';
-      document.body.appendChild(ta);
-      ta.select();
-      document.execCommand('copy');
-      ta.remove();
-      done();
-    } catch(e) { toast('কপি করা যায়নি — প্রিন্ট করুন'); }
-  }
+  copyToClipboard(txt)
+    .then(function(){ toast('হিসাব কপি হয়েছে 📋'); })
+    .catch(function(){ toast('কপি করা যায়নি — প্রিন্ট করুন'); });
 }
 
 /* ============================================================
@@ -1772,6 +2162,34 @@ document.addEventListener('click', function(ev){
     case 'demo': demoData(); break;
     case 'print': window.print(); break;
     case 'copy': copySummary(); break;
+    case 'cloudConnect': {
+      const cfg = cloudReadForm();
+      if (cfg) {
+        ui.cloudDraft = { url: cfg.url, key: cfg.key, room: cfg.room };
+        cloudConnect({ cfg: cfg });
+      }
+      break;
+    }
+    case 'cloudSync':
+      if (cloud.client) { cloudPush(); toast('সিঙ্ক হচ্ছে…'); }
+      else toast('আগে Supabase-এ সংযুক্ত করুন');
+      break;
+    case 'cloudShare': cloudShare(); break;
+    case 'cloudDisconnect': cloudDisconnect(); break;
+    case 'cloudNewRoom': {
+      const r = newRoomCode();
+      const el2 = document.getElementById('cloudRoom');
+      if (el2) el2.value = r;
+      ui.suggestedRoom = r;
+      ui.cloudDraft = Object.assign({}, ui.cloudDraft, { room: r });
+      toast('নতুন রুম কোড তৈরি হলো');
+      break;
+    }
+    case 'cloudCopySql':
+      copyToClipboard(CLOUD_SQL)
+        .then(function(){ toast('SQL কপি হয়েছে — Supabase SQL Editor-এ পেস্ট করুন'); })
+        .catch(function(){ toast('কপি করা যায়নি — হাতে সিলেক্ট করে কপি করুন'); });
+      break;
   }
 });
 
@@ -1803,6 +2221,11 @@ document.addEventListener('submit', function(ev){
 
 document.addEventListener('input', function(ev){
   const t = ev.target;
+
+  if (t.id === 'cloudUrl' || t.id === 'cloudKey' || t.id === 'cloudRoom') {
+    ui.cloudDraft = { url: valOf('cloudUrl'), key: valOf('cloudKey'), room: valOf('cloudRoom') };
+    return;
+  }
 
   if (t.dataset.live === 'bulk') {
     const id = t.dataset.member;
@@ -1899,6 +2322,7 @@ document.addEventListener('change', function(ev){
 const duty0 = rotationInfo(todayStr());
 ui.draft.memberId = duty0 ? duty0.member.id : (state.members[0] ? state.members[0].id : '');
 render();
+cloudBoot();
 
 })();
 </script>
