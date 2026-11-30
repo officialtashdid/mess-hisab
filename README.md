@@ -63,7 +63,13 @@ anon key পাবলিক, কপি হয়ে গেলে সেটা �
 ব্রাউজারের ডেটা ক্লিয়ার করলেও ক্লাউড থেকে ফিরে আসে, তবুও মাঝে মাঝে
 **সেটিংস → ব্যাকআপ ডাউনলোড** করে রাখা ভালো।
 
-## ডিপ্লয় (Vercel)
+## ডিপ্লয় (Vercel) — অটো
+
+`main`-এ পুশ করলেই GitHub Actions ([`.github/workflows/deploy.yml`](.github/workflows/deploy.yml))
+Vercel-এ প্রোডাকশন ডিপ্লয় করে। রিপো সিক্রেটে `VERCEL_TOKEN`, `VERCEL_ORG_ID`,
+`VERCEL_PROJECT_ID` সেট করা আছে — আলাদা করে কিছু করতে হয় না।
+
+ম্যানুয়ালি ডিপ্লয় করতে চাইলে:
 
 ```bash
 npm i -g vercel
