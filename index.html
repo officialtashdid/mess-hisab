@@ -804,8 +804,16 @@ function timeStr(ts){
   return pad2(d.getHours()) + ':' + pad2(d.getMinutes()) + ':' + pad2(d.getSeconds());
 }
 
-function loadCloudSDK(){
-  if (window.supabase && window.supabase.createClient) return Promise.resolve(window.supabase);
+function withTimeout(p, ms){
+  return Promise.race([
+    p,
+    new Promise(function(_, reject){
+      setTimeout(function(){ reject(new Error('সংযোগ সময় শেষ — ইন্টারনেট বা key ঠিক আছে কিনা দেখুন')); }, ms || 12000);
+    })
+  ]);
+}
+
+function loadCloudSDK(){  if (window.supabase && window.supabase.createClient) return Promise.resolve(window.supabase);
   if (cloud.sdk) return cloud.sdk;
   cloud.sdk = new Promise(function(resolve, reject){
     const s = document.createElement('script');
@@ -839,6 +847,14 @@ async function cloudConnect(opts){
   opts = opts || {};
   const cfg = opts.cfg || cloudReadForm();
   if (!cfg) return;
+  if (location.protocol === 'file:') {
+    cloud.status = 'error';
+    cloud.error = 'লোকাল ফাইল (file://) থেকে ক্লাউড সিঙ্ক হয় না — লাইভ সাইটে খুলুন';
+    cloudPaint();
+    if (!opts.silent) toast('লোকাল ফাইল থেকে ক্লাউড সিঙ্ক হয় না — লাইভ সাইট ব্যবহার করুন');
+    render();
+    return;
+  }
   cloud.status = 'connecting';
   cloud.error = '';
   cloudPaint();
@@ -847,7 +863,7 @@ async function cloudConnect(opts){
     const client = sdk.createClient(cfg.url, cfg.key, {
       auth: { persistSession: false, autoRefreshToken: false }
     });
-    const res = await client.rpc('mess_get', { p_room: cfg.room });
+    const res = await withTimeout(client.rpc('mess_get', { p_room: cfg.room }), 12000);
     if (res.error) throw res.error;
     const row = Array.isArray(res.data) ? res.data[0] : res.data;
 
@@ -856,7 +872,7 @@ async function cloudConnect(opts){
     cloudStoreCfg(cfg);
 
     if (!row || !cloudHasContent(row.data)) {
-      const put = await client.rpc('mess_put', { p_room: cfg.room, p_data: state });
+      const put = await withTimeout(client.rpc('mess_put', { p_room: cfg.room, p_data: state }), 12000);
       if (put.error) throw put.error;
       cloud.lastWrite = put.data || '';
       cloud.lastApplied = put.data || '';
@@ -912,7 +928,7 @@ async function cloudPush(){
   cloud.status = 'syncing';
   cloudPaint();
   try {
-    const res = await cloud.client.rpc('mess_put', { p_room: cloud.cfg.room, p_data: state });
+    const res = await withTimeout(cloud.client.rpc('mess_put', { p_room: cloud.cfg.room, p_data: state }), 12000);
     if (res.error) throw res.error;
     cloud.status = 'on';
     cloud.lastWrite = res.data || '';
@@ -935,7 +951,7 @@ async function cloudPush(){
 async function cloudPull(){
   if (!cloud.client || !cloud.cfg || cloud.busy) return;
   try {
-    const res = await cloud.client.rpc('mess_get', { p_room: cloud.cfg.room });
+    const res = await withTimeout(cloud.client.rpc('mess_get', { p_room: cloud.cfg.room }), 12000);
     if (res.error) throw res.error;
     const row = Array.isArray(res.data) ? res.data[0] : null;
     if (row && row.data && String(row.updated_at) !== String(cloud.lastApplied)) {
@@ -1011,6 +1027,21 @@ function cloudParseHash(){
 }
 
 function cloudBoot(){
+  if (location.protocol === 'file:') {
+    const fh = cloudParseHash();
+    if (fh) {
+      cloudStoreCfg(fh);
+      try { history.replaceState(null, '', location.pathname); } catch(e) {}
+      cloud.cfg = fh;
+    }
+    const c0 = cloud.cfg || cloudLoadCfg();
+    if (c0) {
+      cloud.cfg = c0;
+      cloud.status = 'error';
+      cloud.error = 'লোকাল ফাইল (file://) থেকে ক্লাউড সিঙ্ক হয় না — লাইভ সাইটে খুলুন';
+    }
+    return;
+  }
   const fromHash = cloudParseHash();
   if (fromHash) {
     cloudStoreCfg(fromHash);
@@ -1837,6 +1868,10 @@ function cloudCardHTML(){
       '<p class="hint" style="margin-bottom:0">সব সদস্যের ফোনে একই ডেটা — Supabase ডাটাবেসে সংরক্ষিত। সংযুক্ত না থাকলেও অ্যাপ লোকাল ডেটায় চলবে।</p></div>' +
       '<span class="badge ' + (cloud.status === 'on' ? 'good' : (cloud.status === 'error' ? 'bad' : '')) + '" id="cloudBadge">' + cloudStatusLabel() + '</span>' +
     '</div>' +
+    (location.protocol === 'file:' ? '<p class="tiny" style="margin:12px 0 0;padding:10px 12px;border-radius:10px;background:var(--surface-2);border:1px solid var(--line);line-height:1.6">' +
+      '⚠️ আপনি ফাইলটা সরাসরি (file://) খুলেছেন — ব্রাউজার এখান থেকে ক্লাউড কানেকশন আটকে দেয়, তাই সিঙ্ক হবে না। ' +
+      'ক্লাউড সিঙ্কের জন্য <a href="https://mess-hisab-sigma.vercel.app" target="_blank" rel="noopener">লাইভ সাইট</a> খুলুন। ' +
+      'এখানকার ডেটা নিতে: <b>ব্যাকআপ ডাউনলোড</b> → লাইভ সাইটে <b>ব্যাকআপ ফিরিয়ে আনুন</b>।</p>' : '') +
     '<div class="form-grid" style="margin-top:14px">' +
       '<label class="field wide"><span>Project URL</span><input type="text" id="cloudUrl" value="' + esc(url) + '" placeholder="https://xxxxx.supabase.co" autocomplete="off" spellcheck="false"></label>' +
       '<label class="field wide"><span>Anon public key</span><input type="text" id="cloudKey" value="' + esc(key) + '" placeholder="eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9…" autocomplete="off" spellcheck="false"></label>' +
